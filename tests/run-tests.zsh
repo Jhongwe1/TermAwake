@@ -16,8 +16,17 @@ T=${T:A}
 typeset -g PASS=0 FAIL=0 W_PID= rc=0
 typeset -gA SENS
 
+# 假 launchctl 啟動的監視程式（不是這個測試的子程序）。先確認那個 PID 真的是測試的監視程式才砍，
+# 避免 PID 被別的程式重複使用時誤殺
+kill_bg_watcher() {
+  local p
+  [[ -r $T/state/watcher.pid ]] && p=$(<$T/state/watcher.pid) || return 0
+  [[ $p == <-> && $(ps -o command= -p $p 2>/dev/null) == *"$TA run"* ]] && kill -9 $p 2>/dev/null
+  return 0
+}
 cleanup() {
   [[ -n $W_PID ]] && kill -9 $W_PID 2>/dev/null
+  kill_bg_watcher
   pkill -f -- "$T/bin/" 2>/dev/null
   rm -rf -- $T
 }
@@ -105,12 +114,41 @@ cat > $T/bin/notifier <<'EOF'
 T=${0:A:h:h}
 print -r -- "NOTIFY ${@[-1]}" >> $T/notified
 EOF
+
+# ---- 假的 launchctl：像 launchd 一樣真的啟動／停止監視程式 -----------------------------
+#      $T/agents/loaded.<label> 存在 = 已載入。呼叫記在 $T/lcalls（不混進 pmset／sudo 的 $T/calls）
+cat > $T/bin/launchctl <<'EOF'
+#!/bin/zsh -f
+T=${0:A:h:h}
+print -r -- "launchctl $*" >> $T/lcalls
+label=${2##*/}
+wpid() { [[ -r $T/state/watcher.pid ]] && kill -0 $(<$T/state/watcher.pid) 2>/dev/null; }
+case $1 in
+  (print)
+    [[ -e $T/agents/loaded.$label ]] || exit 113
+    if [[ $label == *.menu ]] || wpid; then print -r -- "	state = running"; else print -r -- "	state = not running"; fi ;;
+  (bootout)
+    rm -f $T/agents/loaded.$label
+    [[ $label != *.menu ]] && wpid && kill -TERM $(<$T/state/watcher.pid) ;;
+  (bootstrap|kickstart)
+    [[ $1 == bootstrap ]] && label=${${3:t}%.plist}
+    : > $T/agents/loaded.$label
+    if [[ $label != *.menu ]] && ! wpid; then
+      /bin/zsh -f $TA_TEST_BIN run >> $T/watcher.out 2>&1 &!
+    fi ;;
+  (*) exit 1 ;;
+esac
+exit 0
+EOF
 chmod +x $T/bin/*
+mkdir -p $T/agents
 
 ENVV=(
   TERMAWAKE_STATE_DIR=$T/state TERMAWAKE_LOG_DIR=$T/logs
   TERMAWAKE_PMSET=$T/bin/pmset TERMAWAKE_SUDO=$T/bin/sudo
   TERMAWAKE_TAWATCH=$T/bin/tawatch TERMAWAKE_NOTIFIER=$T/bin/notifier
+  TERMAWAKE_LAUNCHCTL=$T/bin/launchctl TERMAWAKE_AGENT_DIR=$T/agents
+  TERMAWAKE_MENU_APP=$T/apps/TermAwake.app TA_TEST_BIN=$TA
   TERMAWAKE_TIME_SCALE=0.05
 )
 BASE_CONFIG=(APPS=FakeTermApp HEARTBEAT=10 THERMAL_COOLDOWN=60 WORK_GRACE=10 RETRY_SECONDS=30)
@@ -155,7 +193,8 @@ app_off()   { sense app=-; }
 reset_world() {
   stop_watcher KILL
   pkill -f -- "$T/bin/tawatch" 2>/dev/null
-  rm -rf $T/state/* $T/logs/* $T/calls $T/notified $T/helper_args $T/sudo_broken $T/sudo_hang $T/helper_crash $T/helper_mute
+  kill_bg_watcher
+  rm -rf $T/state/*(N) $T/logs/*(N) $T/calls $T/lcalls $T/agents/*(N) $T/notified $T/helper_args $T/sudo_broken $T/sudo_hang $T/helper_crash $T/helper_mute
   print 0 >| $T/sd
   SENS=(app - batt 0 pct 80 lid 0 ext 0 therm 0 lpm 0 work 0)
   sense
@@ -545,9 +584,16 @@ stays "NOTIFY=0 → 沒有發通知" 0.6 '(( $(notified "") == 0 ))'
 
 section "29. 真的感測小幫手（這台電腦有編譯器才測）"
 stop_watcher TERM
-if /usr/bin/xcode-select -p >/dev/null 2>&1 &&
-   /usr/bin/xcrun cc -O2 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework IOKit -framework CoreGraphics \
-     -o $T/tawatch-real $ROOT/src/tawatch.m 2>$T/cc.err; then
+# 沒有編譯器才略過；有編譯器卻編不過（包括 -Werror 下的警告）一定要算失敗，不能默默略過
+build() {  # $1 = 輸出檔，其餘 = 編譯參數 → REPLY = ok／fail／skip
+  REPLY=skip
+  /usr/bin/xcode-select -p >/dev/null 2>&1 || return 0
+  if /usr/bin/xcrun cc -O2 -Wall -Wextra -Werror -fobjc-arc "${@:2}" -o $1 2>$1.err; then REPLY=ok
+  else REPLY=fail; fail "編譯失敗（有編譯器卻編不過；-Werror 下的警告也算）：$(grep -m1 'error:' $1.err)"
+  fi
+}
+build $T/tawatch-real -framework AppKit -framework IOKit -framework CoreGraphics $ROOT/src/tawatch.m
+if [[ $REPLY == ok ]]; then
   pass "src/tawatch.m 編譯成功，而且沒有任何警告（-Wall -Wextra -Werror）"
   one=$($T/tawatch-real --once --apps "Terminal")
   check "--once 印出一行格式正確的狀態" '[[ $one =~ "^S1 gen=0 pid=[0-9]+ why=once seq=1 app=[^ ]+ batt=[01] pct=-?[0-9]+ lid=-?[01] ext=-?[0-9]+ therm=-?[0-4] lpm=[01] sd=-?[01] work=-1$" ]]'
@@ -576,15 +622,127 @@ if /usr/bin/xcode-select -p >/dev/null 2>&1 &&
   check "監視程式用真的小幫手也能正常運作（收到資料並做出判斷）" 'wait_for 4 "[[ \$(state) == app-not-running ]]"'
   stop_watcher TERM
   check "監視程式結束時，真的小幫手也一起結束" '! pgrep -x tawatch-real >/dev/null'
-else
-  print "  （這台電腦沒有編譯器，略過；錯誤訊息：$(<$T/cc.err 2>/dev/null)）"
+elif [[ $REPLY == skip ]]; then
+  print "  （這台電腦沒有編譯器，略過）"
 fi
 
-section "30. 安全檢查"
+section "30. 狀態檔（給 status 和選單列圖示看）"
+reset_world
+app_on; start_watcher
+check "（禁止睡眠）" '[[ $(sd) == 1 ]]'
+check "第三行是選單列圖示要顯示的設定值" '[[ $(sed -n 3p $T/state/state) == "apps=FakeTermApp mode=app battmin=20 idle=0" ]]'
+config BATTERY_MIN=35 APPS="FakeTermApp Other"
+check "設定改了 → 第三行跟著更新（多個 App 用逗號分開）" '[[ $(sed -n 3p $T/state/state) == "apps=FakeTermApp,Other mode=app battmin=35 idle=0" ]]'
+config
+sense pct=81   # 改設定會重新啟動感測小幫手：等新的小幫手回報過，才能讓它暫時不回報
+check "第二行在防睡眠時是 sd=1" '[[ $(sed -n 2p $T/state/state) == *" sd=1 "* ]]'
+: > $T/helper_mute   # 讓感測小幫手暫時不回報：證明 sd=0 是監視程式自己確認後寫的，不是等小幫手
+out=$(ta pause)
+check "暫停後，狀態檔立刻是 sd=0（不用等感測小幫手 0.5 秒後回報；圖示不會慢半拍）" '[[ $(state) == paused && $(sed -n 2p $T/state/state) == *" sd=0 "* ]]'
+rm -f $T/helper_mute
+out=$(ta resume)
+check "（取消暫停 → 禁止睡眠）" 'wait_for 4 "[[ \$(sd) == 1 && \$(state) == engaged ]]"'
+
+section "31. termawake stop／start（選單列圖示的「結束 TermAwake」和重新打開）"
+reset_world
+rm -f $T/agents/*(N) $T/lcalls
+print '<plist/>' >| $T/agents/io.github.jhongwe1.termawake.plist
+print '<plist/>' >| $T/agents/io.github.jhongwe1.termawake.menu.plist
+: > $T/agents/loaded.io.github.jhongwe1.termawake; : > $T/agents/loaded.io.github.jhongwe1.termawake.menu
+app_on; start_watcher
+check "（禁止睡眠）" '[[ $(sd) == 1 ]]'
+out=$(ta pause)
+check "（先暫停，看 stop 會不會一起清掉）" '[[ -e $T/state/paused && $(sd) == 0 ]]'
+ta stop > $T/stop.out 2>&1; rc=$?
+check "termawake stop 成功（結束碼 0）" '(( rc == 0 ))'
+check "監視程式結束了（launchd bootout）" '! alive $W_PID'
+wait $W_PID 2>/dev/null; W_PID=
+check "SleepDisabled 是 0、沒有標記檔" '[[ $(sd) == 0 ]] && ! marker'
+check "暫停也一起清掉（結束 = 全部關掉；重新打開時從頭開始）" '[[ ! -e $T/state/paused ]]'
+check "最後一步才結束選單列圖示（從圖示按「結束」時，圖示要撐到監視程式收拾完）" 'tail -1 $T/lcalls | grep -q "bootout gui/[0-9]*/io.github.jhongwe1.termawake.menu"'
+out=$(ta status)
+check "status 說明是被結束的（不是當掉），並提示 termawake start" '[[ $out == *已結束* && $out == *"termawake start"* ]]'
+stays "結束之後就算 Terminal 開著也不會再防睡眠" 0.6 '[[ $(sd) == 0 ]]'
+ta start > $T/start.out 2>&1; rc=$?
+check "termawake start → 用 launchctl bootstrap 重新載入監視程式和選單列圖示" '(( rc == 0 )) && grep -q "bootstrap gui/[0-9]*/* .*io.github.jhongwe1.termawake.plist" $T/lcalls && grep -q "bootstrap .*termawake.menu.plist" $T/lcalls'
+check "啟動後立刻回到防睡眠（Terminal 開著，而且之前的暫停不會留下來）" '[[ $(sd) == 1 && $(state) == engaged ]]'
+check "start 等到監視程式做出判斷才回報" 'grep -q "TermAwake 執行中" $T/start.out && grep -q "防睡眠生效中" $T/start.out'
+n0=$(count 'disablesleep 0'); n1=$(count 'disablesleep 1')
+ta start > $T/start2.out 2>&1
+check "已經在跑時再 start → kickstart（不會重開、不會亂切換）" 'grep -q "kickstart gui/[0-9]*/io.github.jhongwe1.termawake$" $T/lcalls && [[ $(sd) == 1 ]] && (( $(count "disablesleep 0") == n0 && $(count "disablesleep 1") == n1 ))'
+W_PID=$(<$T/state/watcher.pid)
+stop_watcher KILL
+check "（監視程式被 kill -9：設定還是 1、標記還在）" '[[ $(sd) == 1 ]] && marker'
+ta stop > $T/stop2.out 2>&1; rc=$?
+check "監視程式已經不在時 stop 自己收拾：SleepDisabled 改回 0、刪標記" '(( rc == 0 )) && [[ $(sd) == 0 ]] && ! marker'
+rm -f $T/agents/io.github.jhongwe1.termawake.plist $T/agents/loaded.*(N)
+ta start > $T/start3.out 2>&1; rc=$?
+check "launchd 設定檔不見了 → start 回報錯誤並提示重新安裝" '(( rc == 1 )) && grep -q "install.sh" $T/start3.out'
+
+section "32. 選單列圖示（TermAwake.app）：用 --dump 檢查每一種狀態的圖示和文字（這台電腦有編譯器才測）"
+reset_world
+build $T/tamenu -framework AppKit $ROOT/src/tamenu.m
+if [[ $REPLY == ok ]]; then
+  pass "src/tamenu.m 編譯成功，而且沒有任何警告（-Wall -Wextra -Werror）"
+  menu() { env TERMAWAKE_STATE_DIR=$T/state TERMAWAKE_LOG_DIR=$T/logs $T/tamenu --dump; }
+  # 契約：監視程式會寫進狀態檔的每一種狀態（state_headline 的每一個 case），選單都要有對應的文字
+  words=(${(f)"$(sed -n '/^state_headline()/,/^}/p' $TA | grep -oE '^[[:space:]]+\([a-z-]+\)' | tr -d ' ()')"})
+  missing=()
+  for w in $words; do grep -q "@\"$w\"" $ROOT/src/tamenu.m || missing+=($w); done
+  check "監視程式的 ${#words} 種狀態，選單都有對應的說明（缺：${missing:-無}）" '(( ${#words} >= 12 && ${#missing} == 0 ))'
+  out=$(menu)
+  check "監視程式沒在跑 → 三角形（需要注意），開關不能按" '[[ $out == *icon=alert* && $out == *"enabled=0"* && $out == *沒有在執行* ]]'
+  start_watcher
+  check "Terminal 沒開 → 空心圖示；開關開著但變灰（這時候暫停沒有意義）" 'm=$(menu); [[ $m == *icon=normal* && $m == *"switch=on enabled=0"* && $m == *"FakeTermApp 沒開"* ]]'
+  app_on
+  check "Terminal 開著 → 實心圖示（防睡眠中），開關可以按" 'm=$(menu); [[ $m == *icon=awake* && $m == *"switch=on enabled=1"* && $m == *防睡眠中* ]]'
+  out=$(menu)
+  check "明細：Terminal 開著、電源、溫度、蓋子" '[[ $out == *"row=FakeTermApp|開著"* && $out == *"row=電源|電池 80%・接著電源"* && $out == *"row=溫度|正常"* && $out == *"row=蓋子|打開"* ]]'
+  out=$(ta pause)
+  check "按開關（= termawake pause）→ 斜線圖示、開關變成關" 'm=$(menu); [[ $m == *icon=paused* && $m == *"switch=off enabled=1"* && $m == *暫停中* ]]'
+  out=$(ta resume)
+  check "再按一次（= termawake resume）→ 實心圖示、開關開" 'm=$(menu); [[ $m == *icon=awake* && $m == *"switch=on"* ]]'
+  sense batt=1 pct=10
+  check "低電量 → 空心圖示，說明電量低於門檻" 'm=$(menu); [[ $m == *icon=normal* && $m == *"電量低於 20%"* && $m == *"row=電源|電池 10%・使用電池"* ]]'
+  config BATTERY_MIN=35
+  sense pct=30
+  check "門檻取自監視程式寫的第三行（設定檔改成 35 → 顯示 35）" '[[ $(menu) == *"電量低於 35%"* ]]'
+  config; sense batt=0 pct=80 lid=1 ext=2
+  check "合蓋＋外接螢幕 → 明細顯示「合上・外接螢幕 2 台」" '[[ $(menu) == *"row=蓋子|合上・外接螢幕 2 台"* ]]'
+  sense lid=0 ext=0 therm=2
+  check "過熱保護 → 空心圖示，說明過熱" 'm=$(menu); [[ $m == *icon=normal* && $m == *過熱保護* && $m == *"row=溫度|重度"* ]]'
+  sense therm=0
+  check "（降溫後恢復防睡眠需要冷卻時間：等它回到實心）" 'wait_for 5 "[[ \$(menu) == *icon=awake* ]]"'
+  stop_watcher KILL
+  check "監視程式被 kill -9（狀態檔還留著）→ 不採用舊資料，改成三角形" '[[ $(menu) == *icon=alert* ]]'
+  # 暫停檔只在「這一次開機」有效（和監視程式的規則一樣）。監視程式不在時測：不會有人先把舊檔刪掉
+  print 'boot=1' >| $T/state/paused
+  check "上一次開機留下的暫停檔 → 不算暫停，開關是開的" '[[ $(menu) == *"switch=on"* ]]'
+  [[ $(/usr/sbin/sysctl -n kern.boottime) =~ 'sec = ([0-9]+)' ]] && print -r -- "boot=$match[1]" >| $T/state/paused
+  check "這一次開機的暫停檔 → 開關是關的" '[[ $(menu) == *"switch=off"* ]]'
+  rm -f $T/state/paused
+  reset_world
+  print 1 >| $T/sd
+  start_watcher
+  check "Terminal 沒開，但 SleepDisabled 被別人設成 1 → 實心（Mac 真的不會睡），並說明不是 TermAwake 設的" 'm=$(menu); [[ $m == *icon=awake* && $m == *"不是 TermAwake 設的"* ]]'
+  app_on
+  check "FOREIGN 狀態 → 實心並說明" 'm=$(menu); [[ $(state) == foreign && $m == *icon=awake* && $m == *"原本就是 1"* ]]'
+  stop_watcher TERM
+  reset_world
+  : > $T/sudo_broken
+  app_on; start_watcher
+  check "改不了設定（免密碼規則壞了）→ 三角形" 'wait_for 3 "[[ \$(state) == error-engage ]]" && [[ $(menu) == *icon=alert*免密碼規則* ]]'
+  rm -f $T/sudo_broken
+  stop_watcher TERM
+elif [[ $REPLY == skip ]]; then
+  print "  （這台電腦沒有編譯器，略過）"
+fi
+
+section "33. 安全檢查"
 check "全程只用過允許的兩條 sudo 指令" '(( $(grepc "^DENIED") == 0 ))'
 check "沒有呼叫任何預期外的 pmset 指令" '(( $(grepc "^UNEXPECTED") == 0 ))'
 
-section "31. 各個指令都能正常執行"
+section "34. 各個指令都能正常執行"
 reset_world; app_on; start_watcher
 check "（禁止睡眠）" '[[ $(sd) == 1 ]]'
 for c in status config version help log; do

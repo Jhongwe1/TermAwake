@@ -11,6 +11,8 @@
 #    termawake config     看設定
 #    termawake doctor     健康檢查（只讀取，不會改任何東西）
 #    termawake restore    緊急：立刻把睡眠設定改回 macOS 預設
+#    termawake stop       結束 TermAwake（恢復正常睡眠；直到 termawake start 或下次登入）
+#    termawake start      啟動 TermAwake（結束之後重新打開）
 #    termawake uninstall  完全移除
 #  給 launchd 用的：
 #    termawake run        監視程式本體（登入時自動啟動，平常不用手動執行）
@@ -20,6 +22,8 @@
 #     有變化就把「目前狀態」寫成一行，送進 FIFO（具名管道）。
 #   ・這支程式（監視程式）：唯一做決定、也唯一會改睡眠設定的程式。平常停在 FIFO 前面等，
 #     收到一行就重新判斷：要不要禁止睡眠、要不要關螢幕、要不要讓 Mac 睡。平常不開任何子程式。
+#   ・TermAwake.app（選單列圖示，src/tamenu.m）：只讀這支程式寫的狀態檔；按開關、結束時
+#     執行這支程式的 pause／resume／stop。不需要任何權限，當掉也不影響防睡眠和安全網。
 # =============================================================================
 #  安全設計（就算當機、被 kill -9、斷電也一定會改回來）
 #   1. 改設定「之前」先寫標記檔（engaged），改回來「之後」才刪掉。
@@ -38,8 +42,9 @@ zmodload zsh/datetime zsh/system zsh/zselect || exit 70
 zmodload -F zsh/stat b:zstat || exit 70
 zmodload -F zsh/files b:zf_mv b:zf_rm b:zf_mkdir || exit 70
 
-typeset -r TA_VERSION=1.3.0
+typeset -r TA_VERSION=1.4.0
 typeset -r TA_LABEL=io.github.jhongwe1.termawake
+typeset -r TA_MENU_LABEL=io.github.jhongwe1.termawake.menu
 
 # ---- 檔案位置（TERMAWAKE_* 環境變數只給自動測試用）----------------------------
 STATE_DIR=${TERMAWAKE_STATE_DIR:-$HOME/Library/Application Support/TermAwake}
@@ -54,8 +59,12 @@ WAKE_FIFO=$STATE_DIR/wake          # 感測小幫手和各個指令都把訊息�
 LOG_FILE=$LOG_DIR/termawake.log
 SUDOERS_FILE=/etc/sudoers.d/termawake
 
+AGENT_DIR=${TERMAWAKE_AGENT_DIR:-$HOME/Library/LaunchAgents}   # launchd 設定檔（監視程式、選單列圖示）
+MENU_APP=${TERMAWAKE_MENU_APP:-$HOME/Applications/TermAwake.app}
+
 PMSET=${TERMAWAKE_PMSET:-/usr/bin/pmset}
 SUDO=${TERMAWAKE_SUDO:-/usr/bin/sudo}
+LAUNCHCTL=${TERMAWAKE_LAUNCHCTL:-/bin/launchctl}
 TAWATCH=${TERMAWAKE_TAWATCH:-$STATE_DIR/tawatch}      # 感測小幫手（install.sh 編譯）
 NOTIFIER=${TERMAWAKE_NOTIFIER:-/usr/bin/osascript}    # 發通知用
 SCALE=${TERMAWAKE_TIME_SCALE:-1}   # 所有等待時間的倍率：正式使用是 1；自動測試用小於 1 的值來加快速度
@@ -548,14 +557,19 @@ write_marker() {
 
 set_state() { CURRENT_STATE=$1; }
 
-# 狀態檔：第一行是判斷結果，第二行是最新的感測資料（給 status 看）。內容沒變就不寫。
+# 狀態檔（給 status 和選單列圖示看）。內容沒變就不寫。
+#   第一行：判斷結果　第二行：最新的感測資料
+#   第三行：選單列圖示要顯示的設定值（設定檔只由這支程式解析，圖示不用自己再解析、驗證一次）
 write_state() {
   local content="$CURRENT_STATE"$'\n'"app=$S_APP batt=$S_BATT pct=$S_PCT lid=$S_LID ext=$S_EXT therm=$S_THERM lpm=$S_LPM sd=$S_SD work=$S_WORK sensor=$SENS_OK"
+  content+=$'\n'"apps=${(j:,:)${=APPS}} mode=$MODE battmin=$BATTERY_MIN idle=$IDLE_MINUTES"
   [[ $content == $STATE_WRITTEN ]] && return 0
   print -r -- $content >| $STATE_FILE.tmp.$$ && zf_mv -f -- $STATE_FILE.tmp.$$ $STATE_FILE && STATE_WRITTEN=$content
 }
 
 # 禁止睡眠（SleepDisabled → 1）。回傳 0 = 成功或接手；2 = 原本就是 1、不是我們設的；1 = 失敗
+# 自己改完（或用 pmset -g 確認過）就把 S_SD 更新成確認過的值：感測小幫手要等 powerd 套用後
+# 0.5 秒才會再回報，這段時間狀態檔（和選單列圖示）不會顯示舊的值
 engage() {
   FOREIGN=0
   if ! read_sleep_disabled; then
@@ -563,6 +577,7 @@ engage() {
     return 1
   fi
   log_clear read-sd
+  S_SD=$REPLY
   if [[ $REPLY == 1 ]]; then
     if [[ -e $MARKER ]]; then
       ENGAGED=1
@@ -582,7 +597,7 @@ engage() {
   log_clear marker
   LAST_TOGGLE_AT=$EPOCHREALTIME
   if run_timeout $CMD_TIMEOUT $SUDO -n $PMSET -a disablesleep 1 >/dev/null 2>&1; then
-    ENGAGED=1
+    ENGAGED=1 S_SD=1
     log_clear sudo
     local why="${S_APP} 開著"
     [[ $MODE == work ]] && why="有程式在工作（${S_WORK} 個保持清醒的請求）"
@@ -592,7 +607,7 @@ engage() {
   fi
   # 失敗了（或逾時）：以「實際狀態」決定標記要不要留
   if read_sleep_disabled && [[ $REPLY == 1 ]]; then
-    ENGAGED=1
+    ENGAGED=1 S_SD=1
     log "WARN: pmset 回報失敗，但設定其實已經生效 → 保留標記"
     return 0
   fi
@@ -609,7 +624,7 @@ release() {
   if run_timeout $CMD_TIMEOUT $SUDO -n $PMSET -a disablesleep 0 >/dev/null 2>&1 &&
      read_sleep_disabled && [[ $REPLY == 0 ]]; then
     zf_rm -f -- $MARKER
-    ENGAGED=0
+    ENGAGED=0 S_SD=0
     log_clear release
     reason_text $reason
     log "RELEASE: $REPLY → SleepDisabled=0（恢復正常睡眠）"
@@ -910,6 +925,9 @@ cmd_status() {
   [[ -r $PAUSE_FILE && $(<$PAUSE_FILE) == "boot=$BOOT_ID" ]] && paused=1
 
   if (( watcher )); then state_headline $state; headline=$REPLY
+  elif ! $LAUNCHCTL print gui/$UID/$TA_LABEL >/dev/null 2>&1; then
+    # launchd 沒有載入 = 被 termawake stop（或選單的「結束 TermAwake」）結束了，不是當掉
+    headline="⏹  TermAwake 已結束：Mac 正常睡眠，打開 ${APPS} 也不會自動防睡眠 → 要打開請輸入：termawake start"
   else headline="⚠️  監視程式沒有在執行（TermAwake 目前沒有作用）→ 請重新執行 install.sh，或用 termawake doctor 檢查"
   fi
   print
@@ -951,6 +969,11 @@ cmd_status() {
   esac
   if [[ -e $SUDOERS_FILE ]]; then print -r -- "  免密碼規則  已安裝（$SUDOERS_FILE）"
   else print -r -- "  免密碼規則  沒有安裝 → 請執行 install.sh"
+  fi
+  if [[ -d $MENU_APP ]]; then
+    if agent_running $TA_MENU_LABEL; then print -r -- "  選單列圖示  執行中（右上角的 >_）"
+    else print -r -- "  選單列圖示  沒有在執行（termawake start 可以打開）"
+    fi
   fi
   print -r -- "  設定檔      $(pretty $CONFIG_FILE)（termawake config 可查看）"
   print -r -- "  紀錄檔      $(pretty $LOG_FILE)（termawake log 可查看）"
@@ -1030,6 +1053,91 @@ cmd_restore() {
   return 1
 }
 
+# launchd 說這個服務正在執行嗎？（$1 = label）
+# 不用 watcher_alive：它會短暫拿一下監視程式的鎖，剛好碰上監視程式啟動的話，監視程式會以為
+# 「已經有一個在跑」而離開。start 正是在監視程式啟動的時候查，所以改問 launchd。
+agent_running() {
+  local out
+  out=$($LAUNCHCTL print gui/$UID/$1 2>/dev/null) || return 1
+  [[ $out == *'state = running'* ]]
+}
+
+# 結束 TermAwake：監視程式和選單列圖示都停掉，Mac 恢復正常睡眠；打開 Terminal 也不會再自動防睡眠，
+# 直到 termawake start、從 Spotlight 打開 TermAwake，或下次登入（launchd 會再載入）。
+# 選單列圖示的「結束 TermAwake」就是執行這個指令。
+cmd_stop() {
+  zf_mkdir -p -- $STATE_DIR $LOG_DIR 2>/dev/null
+  load_config
+  log "USER: termawake stop"
+  # bootout：launchd 送 TERM 給監視程式，它結束前會先把睡眠設定改回來（EXIT trap）；之後也不會被 KeepAlive 重開
+  if $LAUNCHCTL print gui/$UID/$TA_LABEL >/dev/null 2>&1; then
+    run_timeout 15 $LAUNCHCTL bootout gui/$UID/$TA_LABEL >/dev/null 2>&1
+  fi
+  local deadline=$(( EPOCHREALTIME + 10 ))
+  while watcher_alive && (( EPOCHREALTIME < deadline )); do zselect -t 10; done
+  if watcher_alive; then
+    print -r -- "❌ 監視程式沒有結束（可能是手動執行的 termawake run），TermAwake 還在運作。"
+    return 1
+  fi
+  # 監視程式已經不在了，標記還在 = 它沒收拾好（例如被 kill -9）→ 由這個指令收拾（不會兩邊同時改）
+  if [[ -e $MARKER ]]; then
+    if run_timeout 5 $SUDO -n $PMSET -a disablesleep 0 >/dev/null 2>&1; then
+      zf_rm -f -- $MARKER
+      log "USER: 監視程式已經不在 → stop 指令直接恢復睡眠"
+    else
+      print -r -- "❌ 改不回睡眠設定。請手動執行（會問密碼）：sudo pmset -a disablesleep 0"
+      return 1
+    fi
+  fi
+  zf_rm -f -- $PAUSE_FILE   # 結束 = 全部關掉；重新打開時從頭開始（開關是開著的）
+  print -r -- "⏹  TermAwake 已結束：Mac 恢復正常睡眠，打開 ${APPS} 也不會自動防睡眠。"
+  print -r -- "   要重新打開：termawake start，或用 Spotlight 打開 TermAwake（下次登入也會自動打開）。"
+  # 最後才關選單列圖示：從圖示的選單按「結束」時，這一步也會結束圖示本身
+  if $LAUNCHCTL print gui/$UID/$TA_MENU_LABEL >/dev/null 2>&1; then
+    run_timeout 15 $LAUNCHCTL bootout gui/$UID/$TA_MENU_LABEL >/dev/null 2>&1
+  fi
+  return 0
+}
+
+# 啟動 TermAwake（監視程式＋選單列圖示）。從 Finder／Spotlight 打開 TermAwake.app 也是執行這個。
+cmd_start() {
+  zf_mkdir -p -- $STATE_DIR $LOG_DIR 2>/dev/null
+  load_config
+  local label plist was_running=0 t0=$EPOCHSECONDS rc=0
+  local -A st
+  agent_running $TA_LABEL && was_running=1
+  for label in $TA_LABEL $TA_MENU_LABEL; do
+    plist=$AGENT_DIR/$label.plist
+    if $LAUNCHCTL print gui/$UID/$label >/dev/null 2>&1; then
+      $LAUNCHCTL kickstart gui/$UID/$label >/dev/null 2>&1   # 已經載入：沒在跑就啟動，在跑就不動
+    elif [[ -r $plist ]]; then
+      $LAUNCHCTL bootstrap gui/$UID $plist >/dev/null 2>&1 || { [[ $label == $TA_LABEL ]] && rc=1; }
+    elif [[ $label == $TA_LABEL ]]; then
+      rc=1
+    fi
+  done
+  (( was_running )) || log "USER: termawake start"
+  if (( rc )); then
+    print -r -- "❌ 無法啟動監視程式（$(pretty $AGENT_DIR/$TA_LABEL.plist) 不在或載入失敗）→ 請重新執行 install.sh"
+    return 1
+  fi
+  # 等監視程式做出第一次判斷（它啟動時會重寫狀態檔）
+  local deadline=$(( EPOCHREALTIME + 5 ))
+  while (( EPOCHREALTIME < deadline )); do
+    state_word
+    if [[ -n $REPLY && $REPLY != starting ]] && zstat -H st -- $STATE_FILE 2>/dev/null &&
+       (( was_running || st[mtime] >= t0 )); then
+      state_headline $REPLY
+      print -r -- "▶️  TermAwake 執行中（選單列右上角的 >_ 圖示）"
+      print -r -- "   $REPLY"
+      return 0
+    fi
+    zselect -t 10
+  done
+  print -r -- "⏳ 已經請 launchd 啟動 TermAwake，過幾秒用 termawake 確認狀態。"
+  return 0
+}
+
 cmd_log() {
   if [[ ! -r $LOG_FILE ]]; then
     print -r -- "還沒有任何紀錄（$(pretty $LOG_FILE)）。"
@@ -1079,8 +1187,17 @@ cmd_doctor() {
   if watcher_alive; then ok "監視程式執行中（PID $(<$PID_FILE)）"
   else no "監視程式沒有在執行 → 重新執行 install.sh"
   fi
-  if /bin/launchctl print gui/$UID/$TA_LABEL >/dev/null 2>&1; then ok "launchd 服務已載入（登入時自動啟動）"
-  else no "launchd 服務沒有載入 → 重新執行 install.sh"
+  if $LAUNCHCTL print gui/$UID/$TA_LABEL >/dev/null 2>&1; then ok "launchd 服務已載入（登入時自動啟動）"
+  else no "launchd 服務沒有載入（被 termawake stop 結束了？）→ termawake start；還是不行就重新執行 install.sh"
+  fi
+  # 選單列圖示（選裝；沒有它 TermAwake 也照常運作，所以只提示、不算問題）
+  if [[ -x $MENU_APP/Contents/MacOS/TermAwake ]]; then
+    if agent_running $TA_MENU_LABEL; then ok "選單列圖示執行中"
+    elif [[ -r $AGENT_DIR/$TA_MENU_LABEL.plist ]]; then inf "選單列圖示沒有在執行（被結束了？termawake start 可以重新打開）"
+    else wn "選單列圖示的 launchd 設定檔不見了 → 重新執行 install.sh"
+    fi
+  elif [[ -r $AGENT_DIR/$TA_MENU_LABEL.plist ]]; then
+    wn "找不到選單列圖示 $(pretty $MENU_APP)（被移到垃圾桶了？）→ 重新執行 install.sh，或 install.sh --no-menu 不裝圖示"
   fi
   # 2. 感測小幫手
   if [[ ! -x $TAWATCH ]]; then
@@ -1301,6 +1418,8 @@ usage() {
   config      看目前的設定和設定檔位置
   doctor      健康檢查（只讀取，不會改任何設定）
   restore     緊急：立刻把睡眠設定改回 macOS 預設，並暫停
+  stop        結束 TermAwake：恢復正常睡眠，打開 Terminal 也不會自動防睡眠（直到 start 或下次登入）
+  start       啟動 TermAwake（結束之後重新打開；也可以用 Spotlight 打開 TermAwake）
   uninstall   完全移除 TermAwake
   version     顯示版本
 
@@ -1325,6 +1444,8 @@ case ${1:-status} in
   (pause)                 cmd_pause ;;
   (resume)                cmd_resume ;;
   (restore)               cmd_restore ;;
+  (stop|quit)             cmd_stop ;;
+  (start)                 cmd_start ;;
   (log|logs)              shift; cmd_log "$@" ;;
   (config)                cmd_config ;;
   (doctor)                cmd_doctor ;;

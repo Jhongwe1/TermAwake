@@ -5,6 +5,7 @@
 #    ./install.sh                 自動判斷你用 Terminal 還是 iTerm2
 #    ./install.sh --app iTerm2    指定要監視的 App
 #    ./install.sh --battery 30    用電池時低於 30% 就恢復睡眠（預設 20）
+#    ./install.sh --no-menu       不要選單列圖示（已經裝了的話會移除）
 #
 #  重複執行沒關係：會更新程式，並保留你原本的設定。
 # =============================================================================
@@ -23,6 +24,11 @@ typeset -r PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 typeset -r LOG_DIR="$HOME/Library/Logs/TermAwake"
 typeset -r SUDOERS_FILE=/etc/sudoers.d/termawake
 typeset -r DOMAIN=gui/$UID
+# 選單列圖示：放在「應用程式」（自己的）資料夾，結束之後可以用 Spotlight 重新打開
+typeset -r MENU_LABEL=$LABEL.menu
+typeset -r MENU_PLIST="$HOME/Library/LaunchAgents/$MENU_LABEL.plist"
+typeset -r MENU_APP="$HOME/Applications/TermAwake.app"
+typeset -r MENU_BUNDLE_ID=io.github.jhongwe1.termawake
 
 step() { print -r -- ""; print -r -- "【$1】$2"; }
 ok()   { print -r -- "   ✅ $*"; }
@@ -31,10 +37,11 @@ warn() { print -r -- "   ⚠️  $*"; }
 die()  { print -r -- "" >&2; print -r -- "❌ $*" >&2; exit 1; }
 
 usage() {
-  print -r -- "用法：./install.sh [--app Terminal|iTerm2] [--battery 5-100]
+  print -r -- "用法：./install.sh [--app Terminal|iTerm2] [--battery 5-100] [--no-menu]
 
   --app       要監視的終端機 App（不指定就自動判斷）
   --battery   用電池時，電量低於幾 % 就恢復正常睡眠（預設 20，最低 5）
+  --no-menu   不要選單列圖示（只用指令操作；已經裝了的話會移除）
 
 其他設定（過熱門檻、低耗電模式、合蓋閒置……）裝好後在設定檔裡改：termawake config"
 }
@@ -99,10 +106,81 @@ install_file() {  # 來源 目的地 權限
   /bin/cp -X -- $1 $tmp && /bin/chmod $3 $tmp && /bin/mv -f -- $tmp $2 || { /bin/rm -f -- $tmp; return 1; }
 }
 
+# 停掉一個 launchd 服務，等它真的結束（最多 10 秒）
+stop_agent() {  # $1 = label
+  /bin/launchctl print $DOMAIN/$1 >/dev/null 2>&1 || return 0
+  /bin/launchctl bootout $DOMAIN/$1 2>/dev/null
+  local i
+  for i in {1..50}; do /bin/launchctl print $DOMAIN/$1 >/dev/null 2>&1 || return 0; /bin/sleep 0.2; done
+}
+
+# 這個 App 是 TermAwake 裝的嗎？（只動自己的，不覆蓋、不刪除別人同名的 App）
+is_our_app() {
+  [[ -d $1 ]] && [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$1/Contents/Info.plist" 2>/dev/null) == $MENU_BUNDLE_ID ]]
+}
+
+remove_menu() {
+  stop_agent $MENU_LABEL
+  /bin/rm -f -- $MENU_PLIST
+  is_our_app $MENU_APP && /bin/rm -rf -- $MENU_APP
+  return 0
+}
+
+# 組出 TermAwake.app（先在暫存位置組好、簽章，再整個換上去：正在執行的舊版不會讀到一半的檔案）
+install_menu_app() {  # $1 = 編譯好的執行檔
+  local tmp="$APP_DIR/TermAwake.app.tmp.$$" ver=${$(/bin/zsh -f $SRC_DIR/bin/termawake version)#TermAwake }
+  /bin/rm -rf -- $tmp
+  /bin/mkdir -p -- $tmp/Contents/MacOS || return 1
+  /bin/cp -X -- $1 $tmp/Contents/MacOS/TermAwake && /bin/chmod 755 $tmp/Contents/MacOS/TermAwake || return 1
+  cat > $tmp/Contents/Info.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>$MENU_BUNDLE_ID</string>
+	<key>CFBundleName</key>
+	<string>TermAwake</string>
+	<key>CFBundleDisplayName</key>
+	<string>TermAwake</string>
+	<key>CFBundleExecutable</key>
+	<string>TermAwake</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$ver</string>
+	<key>CFBundleVersion</key>
+	<string>$ver</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License — https://github.com/Jhongwe1/TermAwake</string>
+</dict>
+</plist>
+EOF
+  /usr/bin/plutil -lint -s $tmp/Contents/Info.plist || { /bin/rm -rf -- $tmp; return 1; }
+  # 在你的電腦上編譯的程式，用「臨時簽章」（ad-hoc）把 Info.plist 一起封進簽章
+  # （成功時 codesign 也會印「replacing existing signature」，所以只有失敗才寫進編譯紀錄）
+  local out
+  out=$(/usr/bin/codesign -s - --force --identifier $MENU_BUNDLE_ID $tmp 2>&1) ||
+    { print -r -- "codesign: $out" >> $BUILD_LOG; /bin/rm -rf -- $tmp; return 1; }
+  /bin/mkdir -p -- ${MENU_APP:h} || { /bin/rm -rf -- $tmp; return 1; }
+  if [[ -e $MENU_APP ]]; then
+    is_our_app $MENU_APP || { /bin/rm -rf -- $tmp; return 2; }
+    /bin/rm -rf -- $MENU_APP || { /bin/rm -rf -- $tmp; return 1; }
+  fi
+  /bin/mv -- $tmp $MENU_APP
+}
+
 # ---- 參數 ----------------------------------------------------------------------
-APP_ARG= BATT_ARG=
+APP_ARG= BATT_ARG= NO_MENU=0 MENU_FAILED=0
 while (( $# )); do
   case $1 in
+    (--no-menu)   NO_MENU=1; shift ;;
     (--app)       (( $# >= 2 )) || die "--app 後面要接 App 名稱，例如：--app iTerm2"; APP_ARG=$2; shift 2 ;;
     (--app=*)     APP_ARG=${1#*=}; shift ;;
     (--battery)   (( $# >= 2 )) || die "--battery 後面要接數字，例如：--battery 20"; BATT_ARG=$2; shift 2 ;;
@@ -144,19 +222,39 @@ ok "macOS $(/usr/bin/sw_vers -productVersion)，帳號 $ME（管理員），已�
 
 # 先編譯感測小幫手並自我測試（還沒動到任何系統設定）。失敗的話就停在這裡。
 /bin/mkdir -p -- $LOG_DIR || die "無法建立 $LOG_DIR"
-BUILD_LOG="$LOG_DIR/tawatch-build.log"
+BUILD_LOG="$LOG_DIR/build.log"
+/bin/rm -f -- "$LOG_DIR/tawatch-build.log"   # 1.3 版的檔名
 HELPER_TMP=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/tawatch.XXXXXX") || die "無法建立暫存檔。"
 if ! /usr/bin/xcrun cc -O2 -Wall -Wextra -fobjc-arc -framework AppKit -framework IOKit -framework CoreGraphics \
        -o $HELPER_TMP $SRC_DIR/src/tawatch.m 2>$BUILD_LOG; then
   /bin/rm -f -- $HELPER_TMP
-  die "感測小幫手編譯失敗（原因見 ~/Library/Logs/TermAwake/tawatch-build.log）。除了這份編譯紀錄，沒有任何東西被修改。"
+  die "感測小幫手編譯失敗（原因見 ~/Library/Logs/TermAwake/build.log）。除了這份編譯紀錄，沒有任何東西被修改。"
 fi
 SELFTEST=$($HELPER_TMP --once --apps Terminal 2>>$BUILD_LOG)
 if [[ $SELFTEST != "S1 "*" therm="* ]]; then
   /bin/rm -f -- $HELPER_TMP
-  die "感測小幫手自我測試失敗（輸出：${SELFTEST:-沒有}）。除了編譯紀錄（~/Library/Logs/TermAwake/tawatch-build.log），沒有任何東西被修改。"
+  die "感測小幫手自我測試失敗（輸出：${SELFTEST:-沒有}）。除了編譯紀錄（~/Library/Logs/TermAwake/build.log），沒有任何東西被修改。"
 fi
 ok "感測小幫手：編譯並通過自我測試（${SELFTEST#*app=Terminal }）"
+
+# 選單列圖示也先編譯、自我測試。它是選裝的：失敗的話只略過圖示，其他照常安裝
+MENU_TMP=
+if (( NO_MENU )); then
+  info "--no-menu：不安裝選單列圖示"
+elif [[ ! -r $SRC_DIR/src/tamenu.m ]]; then
+  warn "找不到 src/tamenu.m → 這次不更新選單列圖示"; MENU_FAILED=1
+else
+  MENU_TMP=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/tamenu.XXXXXX") || die "無法建立暫存檔。"
+  MENU_TEST_DIR=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/tamenu-test.XXXXXX") || die "無法建立暫存資料夾。"
+  if /usr/bin/xcrun cc -O2 -Wall -Wextra -fobjc-arc -framework AppKit -o $MENU_TMP $SRC_DIR/src/tamenu.m 2>>$BUILD_LOG &&
+     [[ $(TERMAWAKE_STATE_DIR=$MENU_TEST_DIR $MENU_TMP --dump 2>>$BUILD_LOG) == icon=alert* ]]; then
+    ok "選單列圖示：編譯並通過自我測試"
+  else
+    warn "選單列圖示編譯或自我測試失敗（原因見 ~/Library/Logs/TermAwake/build.log）→ 這次不更新圖示，其他功能照常"
+    /bin/rm -f -- $MENU_TMP; MENU_TMP= MENU_FAILED=1
+  fi
+  /bin/rm -rf -- $MENU_TEST_DIR
+fi
 
 # ---- 1. 判斷要監視哪個 App ------------------------------------------------------
 step 1 "判斷你用的是哪個終端機 App"
@@ -223,8 +321,8 @@ EOF
 )
   # 檔名刻意不含「.」：macOS 的 sudo 會「忽略」sudoers.d 裡檔名有點的檔案（例如 termawake.conf）
   run_as_root "$ROOT_SCRIPT" "TermAwake 要建立免密碼規則：只允許 pmset -a disablesleep 0 和 1 這兩條指令。" ||
-    { /bin/rm -f -- $HELPER_TMP; die "沒有完成（可能是取消了密碼視窗，或密碼錯誤）。到目前為止沒有任何東西被修改，可以再執行一次 ./install.sh。"; }
-  sudoers_works || { /bin/rm -f -- $HELPER_TMP; die "規則寫進去了，但測試時還是需要密碼。請把畫面上的訊息貼到 GitHub Issues。"; }
+    { /bin/rm -f -- $HELPER_TMP $MENU_TMP; die "沒有完成（可能是取消了密碼視窗，或密碼錯誤）。到目前為止沒有任何東西被修改，可以再執行一次 ./install.sh。"; }
+  sudoers_works || { /bin/rm -f -- $HELPER_TMP $MENU_TMP; die "規則寫進去了，但測試時還是需要密碼。請把畫面上的訊息貼到 GitHub Issues。"; }
   ok "已建立 $SUDOERS_FILE（擁有者 root:wheel、權限 0440、通過 visudo 語法檢查）"
 fi
 /usr/bin/sudo -k 2>/dev/null
@@ -317,8 +415,74 @@ done
 (( loaded )) || die "無法載入 launchd 服務（launchctl bootstrap 失敗）。可以登出再登入後重新執行 ./install.sh。"
 ok "已載入 launchd 服務：$LABEL"
 
-# ---- 5. 確認 --------------------------------------------------------------------
-step 5 "確認是否生效"
+# ---- 5. 選單列圖示（選裝）--------------------------------------------------------
+step 5 "選單列圖示（右上角的 >_）"
+if (( NO_MENU )); then
+  if [[ -e $MENU_PLIST ]] || is_our_app $MENU_APP; then
+    remove_menu && ok "已移除選單列圖示（只用指令操作）"
+  else
+    info "不安裝選單列圖示（只用指令操作）"
+  fi
+elif (( MENU_FAILED )); then
+  # 編譯失敗不是你要求移除：原本裝好的圖示（舊版也能讀新版的狀態檔）就留著
+  if [[ -e $MENU_PLIST ]] && is_our_app $MENU_APP; then warn "沿用原本的選單列圖示（這次的版本編譯失敗）"
+  else warn "這次沒有安裝選單列圖示（編譯失敗）；TermAwake 其他功能照常"
+  fi
+else
+  stop_agent $MENU_LABEL   # 先停掉舊的圖示，再換新的 App
+  install_menu_app $MENU_TMP; rc=$?
+  /bin/rm -f -- $MENU_TMP
+  if (( rc == 2 )); then
+    warn "$MENU_APP 已經存在，但不是 TermAwake 裝的 → 不覆蓋它，這次不裝圖示"
+  elif (( rc )); then
+    warn "無法安裝 $MENU_APP（原因見 ~/Library/Logs/TermAwake/build.log）→ 這次不裝圖示，其他功能照常"
+  else
+    ok "App：~/Applications/TermAwake.app（結束之後可以用 Spotlight 搜尋 TermAwake 重新打開）"
+    PLIST_TMP="$MENU_PLIST.tmp.$$"
+    cat > $PLIST_TMP <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$MENU_LABEL</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$(xml_escape $MENU_APP/Contents/MacOS/TermAwake)</string>
+		<string>--agent</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>StandardOutPath</key>
+	<string>$(xml_escape $LOG_DIR/launchd.log)</string>
+	<key>StandardErrorPath</key>
+	<string>$(xml_escape $LOG_DIR/launchd.log)</string>
+</dict>
+</plist>
+EOF
+    # KeepAlive 只設 Crashed：當掉會自動重開；你按「結束」（正常結束）就不會被重開，直到下次登入
+    /usr/bin/plutil -lint -s $PLIST_TMP || { /bin/rm -f $PLIST_TMP; die "選單列圖示的 launchd 設定檔格式錯誤。"; }
+    /bin/mv -f -- $PLIST_TMP $MENU_PLIST
+    /bin/launchctl enable $DOMAIN/$MENU_LABEL 2>/dev/null
+    if /bin/launchctl bootstrap $DOMAIN $MENU_PLIST 2>/dev/null; then
+      ok "已載入 launchd 服務：$MENU_LABEL（登入時自動打開，當掉自動重開）"
+    else
+      warn "選單列圖示載入失敗（launchctl bootstrap）→ 可以登出再登入，或執行 termawake start"
+    fi
+  fi
+fi
+
+# ---- 6. 確認 --------------------------------------------------------------------
+step 6 "確認是否生效"
 for i in {1..40}; do
   if [[ -r $STATE_FILE ]]; then st=("${(@f)$(<$STATE_FILE)}"); [[ ${st[1]-} != (|starting) ]] && break; fi
   /bin/sleep 0.25
@@ -327,6 +491,9 @@ done
 
 print -r -- "🎉 安裝完成！以後什麼都不用做："
 print -r -- "   打開 $APPS → 立刻自動防睡眠；完全結束 $APPS（⌘Q）→ 立刻恢復原本的睡眠設定。"
+if [[ -e $MENU_PLIST ]]; then
+  print -r -- "   右上角選單列的 >_ 圖示：實心 = 防睡眠中；點一下可以暫停（開關）、看狀態、結束 TermAwake。"
+fi
 print -r -- ""
 print -r -- "   常用指令：termawake（看狀態）、termawake pause（暫停）、termawake resume（恢復）"
 print -r -- "   檢查一切是否正常：termawake doctor　　看設定：termawake config　　完全移除：termawake uninstall"
